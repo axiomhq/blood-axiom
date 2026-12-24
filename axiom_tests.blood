@@ -1,0 +1,226 @@
+// Ported from https://github.com/axiomhq/axiom-go at fbb150b. MIT license, see LICENSE-axiom-go.
+namespace axiom.tests
+
+const API: str = "xaat-XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"
+const PERSONAL: str = "xapt-XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"
+const ORG: str = "awkward-identifier-c3po"
+const GOOD: str = "{\"ingested\":1,\"failed\":0,\"failures\":[],\"processedBytes\":25,\"blocksCreated\":0,\"walLength\":1}"
+
+/// Gives `replies` in order, and the last one from then on. The stub below it records the requests.
+pub layer Script(move replies: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    let at: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let i = at.with { mut n => { n += 1; n - 1 } }
+        http.ClientStubCtrl.set_default_reply(.Some(replies[std.num.min(i, replies.len() - 1)].clone()))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+pub fn config() -> axiom.Config { axiom.Config { url: "http://api.axiom.local", token: API } }
+
+pub fn answer(status: u16, headers: [(str, str)], body: str) -> http.StubReply {
+    let all = http.ClientHeaders.new()
+    for h in headers { all.set(h.0, h.1) ?? () }
+    .Ok { status, headers: all, body: std.bytes.of_str(body) }
+}
+
+pub fn json(status: u16, body: str) -> http.StubReply {
+    answer(status, [("Content-Type", "application/json"), ("X-Axiom-Trace-Id", "abc")], body)
+}
+
+pub fn good() -> http.StubReply { json(200, GOOD) }
+
+fn lost() -> http.StubReply { .Err { kind: .Transport { detail: "connection reset" } } }
+
+fn ingest(config: axiom.Config) -> axiom.Status needs { http.Client, std.sys.Clock, std.sys.Random } fails { axiom.Error } {
+    axiom.Client.new(config.clone())?.ingest("test", std.bytes.of_str("[{}]"), .Json)?
+}
+
+/// Sends one request that is answered with `replies`, and returns the error's text and the number of requests.
+fn failure(config: axiom.Config, move replies: Vec<http.StubReply>) -> (axiom.Error, u64) fails { NotFound } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script(replies) } {
+            let sent = try ingest(config)
+            let .Err(e) = sent else { fail NotFound {} }
+            (e, http.ClientStubCtrl.request_count())
+        }
+    }
+}
+
+test "a configuration is checked as in Go" {
+    let c = config()
+    for (token, org_id, url, want) in [
+        ("", "", "https://api.axiom.co", "missing token"),
+        ("", ORG, "https://api.axiom.co", "missing token"),
+        ("XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX", "", "https://api.axiom.co", "invalid token"),
+        (PERSONAL, "", "https://api.axiom.co", "missing organization id"),
+        (PERSONAL, "", "http://api.axiom.local", ""),
+        (PERSONAL, ORG, "https://api.axiom.co", ""),
+        (PERSONAL, ORG, "https://api.axiom.co/", ""),
+        (PERSONAL, ORG, "https://dev.axiom.co", ""),
+        (API, "", "https://api.axiom.co", ""),
+        (API, "", "not a valid url", "parse \"not a valid url\": invalid URI for request"),
+    ] {
+        let made = try axiom.Client.new(axiom.Config { token: token.clone(), org_id: org_id.clone(), url: url.clone() })
+        let got = if made is .Err(e) { "$e" } else { "" }
+        std.test.assert_eq("$token $org_id $url", got, want)
+    }
+    for (edge, edge_url) in [("edge.axiom.co", ""), ("", "https://edge.axiom.co")] {
+        let made = try axiom.Client.new(axiom.Config { token: PERSONAL, org_id: ORG, edge: edge.clone(), edge_url: edge_url.clone() })
+        assert made is .Err(e) && "$e" == "personal tokens are not supported for edge ingestion, use an API token (xaat-)"
+    }
+    assert (try axiom.Client.new(axiom.Config { edge_url: "not a valid url", ..c })).is_err()
+}
+
+test "the environment configures a client" {
+    provide { std.sys.Env.Test } {
+        assert (try axiom.Client.from_env()) is .Err(e) && "$e" == "missing token"
+        for (name, value) in [("AXIOM_TOKEN", API), ("AXIOM_ORG_ID", ORG), ("AXIOM_URL", "http://a"), ("AXIOM_EDGE", "b"), ("AXIOM_EDGE_URL", "http://c")] {
+            std.sys.Env.Test.set(name, value)
+        }
+        let c = axiom.Config.from_env()
+        assert c.token == API && c.org_id == ORG && c.url == "http://a" && c.edge == "b" && c.edge_url == "http://c"
+        std.sys.Env.Test.set("AXIOM_URL", "")
+        assert axiom.Config.from_env().url == "https://api.axiom.co"
+    }
+}
+
+test "events go where the configuration says" {
+    for (url, edge, edge_url, dataset, want) in [
+        ("http://api.axiom.local", "", "", "test", "http://api.axiom.local/v1/datasets/test/ingest"),
+        ("http://api.axiom.local/", "", "", "test", "http://api.axiom.local/v1/datasets/test/ingest"),
+        ("http://api.axiom.local:81/x?y=1", "", "", "test", "http://api.axiom.local:81/v1/datasets/test/ingest"),
+        ("http://a", "", "https://eu-central-1.aws.edge.axiom.co", "test", "https://eu-central-1.aws.edge.axiom.co/v1/ingest/test"),
+        ("http://a", "", "https://eu-central-1.aws.edge.axiom.co/", "test", "https://eu-central-1.aws.edge.axiom.co/v1/ingest/test"),
+        ("http://a", "", "http://localhost:3400/ingest", "test", "http://localhost:3400/ingest"),
+        ("http://a", "", "http://localhost:3400/ingest?a=b", "test", "http://localhost:3400/ingest"),
+        ("http://a", "eu-central-1.aws.edge.axiom.co", "", "my-data.set_1", "https://eu-central-1.aws.edge.axiom.co/v1/ingest/my-data.set_1"),
+        ("http://a", "secondary.edge.axiom.co", "https://primary.edge.axiom.co", "test", "https://primary.edge.axiom.co/v1/ingest/test"),
+        ("http://a", "", "", "a/../b?c#d", "http://a/v1/datasets/a%2F..%2Fb%3Fc%23d/ingest"),
+    ] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(good())) } {
+            let c = axiom.Client.new(axiom.Config { token: API, url: url.clone(), edge: edge.clone(), edge_url: edge_url.clone() })?
+            let _ = c.ingest(dataset, std.bytes.of_str("[{}]"), .Json)?
+            std.test.assert_eq(want, http.ClientStubCtrl.requests()[0].url, want)
+        }
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(good())) } {
+        for dataset in ["", ".", ".."] {
+            let sent = try axiom.Client.new(config())?.ingest(dataset, std.bytes.of_str("[{}]"), .Json)
+            assert sent is .Err(e) && e.kind == .Invalid && "$e" == "missing dataset name"
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "every request says who sends it" {
+    for (token, org_id, want_org) in [(API, ORG, ""), (PERSONAL, ORG, ORG), (PERSONAL, "", "")] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(good())) } {
+            let _ = ingest(axiom.Config { token: token.clone(), org_id: org_id.clone(), ..config() })?
+            let h = http.ClientStubCtrl.requests()[0].headers.clone()
+            assert h.get("Authorization") == .Some("Bearer $token") && h.get("Accept") == .Some("application/json")
+            assert h.get("User-Agent") == .Some("blood-axiom/0.1.0") && (h.get("X-Axiom-Org-Id") ?? "") == want_org
+        }
+    }
+}
+
+test "errors read as in Go" {
+    for (status, kind, body, want) in [
+        (400u16, "text/plain", "Bad Request", "API error 400: Bad Request"),
+        (403, "", "Forbidden", "API error 403: Forbidden"),
+        (400, "application/json", "{\"message\":\"This is a Bad Request error\"}\n", "API error 400: This is a Bad Request error"),
+        (400, "Application/JSON; charset=utf-8", "{\"message\":\"m\",\"code\":7}", "API error 400: m"),
+        (400, "application/vnd.metrics.v4+json", "{\"message\":\"m\"}", "API error 400: Bad Request"),
+        (401, "application/json", "{\"message\":\"You are not allowed here!\"}", "API error 401: You are not allowed here!"),
+        (404, "application/json", "{\"error\":\"x\"}", "API error 404: Not Found"),
+        (404, "application/json", "{\"message\":\"\",\n\"a\":1}", "API error 404: {\"message\":\"\", \"a\":1}"),
+        (422, "text/plain", "", "API error 422: Unprocessable Entity"),
+        (429, "text/plain", "", "API error 429: Too Many Requests"),
+        (430, "text/plain", "", "API error 430: "),
+    ] {
+        let (e, sent) = failure(config(), [answer(status, [("Content-Type", kind.clone()), ("X-Axiom-Trace-Id", "abc")], body)])?
+        std.test.assert_eq(want, "$e", want)
+        assert e.kind == .Refused && e.status == status && e.trace_id == "abc" && sent == 1
+    }
+    let (e, _) = failure(config(), [json(400, "<html>")])?
+    assert "$e".starts_with("error decoding 400 error response: ") && e.status == 400
+}
+
+test "a limit says when to come back" {
+    let reset = std.time.parse_rfc3339("2026-12-24T12:00:00Z")?.ns / 1_000_000_000
+    for (prefix, scope, left, want) in [
+        ("X-RateLimit", "anonymous", 3600i64, "rate limit exceeded: try again in 1h0m0s"),
+        ("X-RateLimit", "user", 3599, "rate limit exceeded: try again in 59m59s"),
+        ("X-IngestLimit", "", 59, "ingest limit exceeded: try again in 59s"),
+        ("X-IngestLimit", "", 0, "ingest limit exceeded: try again in 0s"),
+        ("X-IngestLimit", "", -61, "ingest limit exceeded: try again in -1m1s"),
+    ] {
+        for status in [429u16, 430] {
+            let headers = [("Content-Type", "application/json"), ("X-Axiom-Trace-Id", "abc"), ("$prefix-Scope", scope.clone()),
+                ("$prefix-Limit", "1000"), ("$prefix-Remaining", "7"), ("$prefix-Reset", "$reset")]
+            provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(answer(status, headers, "{\"message\":\"limit exceeded\"}"))) } {
+                std.sys.Clock.Test.advance(std.time.seconds(reset - left))
+                let sent = try ingest(config())
+                assert sent is .Err(e) && e.kind == .Limited && e.status == status && e.trace_id == "abc"
+                assert sent is .Err(e) && e.limit is .Some(l) && l.scope == scope && l.limit == 1000 && l.remaining == 7
+                    && l.reset.ns == reset * 1_000_000_000 && l.kind == (if scope.is_empty() { axiom.LimitKind.Ingest } else { .Rate })
+                if sent is .Err(e) { std.test.assert_eq(want, "$e", want) }
+                assert http.ClientStubCtrl.request_count() == 1
+            }
+        }
+    }
+    // A proxy in front of Axiom doesn't send the headers.
+    let (e, _) = failure(config(), [json(429, "{\"message\":\"slow down\"}")])?
+    assert e.kind == .Refused && "$e" == "API error 429: slow down" && e.limit.is_none()
+}
+
+test "only a lost answer or a 5xx is worth another try" {
+    let scripts: Vec<Vec<http.StubReply>> = [
+        [answer(500, [], ""), answer(502, [], ""), answer(504, [], ""), good()],
+        [lost(), lost(), lost(), good()],
+    ]
+    for replies in scripts {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Script(replies.clone()) } {
+                assert ingest(config())?.ingested == 1
+                assert http.ClientStubCtrl.request_count() == 4
+                for r in http.ClientStubCtrl.requests() { assert r.body is .Bytes { data } && data == std.bytes.of_str("[{}]") }
+            }
+        }
+    }
+    let (e, sent) = failure(axiom.Config { retry: false, ..config() }, [json(503, "{\"message\":\"m\"}"), good()])?
+    assert "$e" == "API error 503: m" && sent == 1
+    let (e, sent) = failure(axiom.Config { retry: false, ..config() }, [lost(), good()])?
+    assert e.kind == .Unanswered && e.status == 0 && sent == 1
+    let (e, sent) = failure(config(), [.Err { kind: .Insecure }, good()])?
+    assert e.kind == .Invalid && sent == 1
+}
+
+test "retries end after ten seconds" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(json(503, "{}"))) } {
+        let sent = try ingest(config())
+        assert sent is .Err(e) && "$e" == "got status code 503" && e.status == 503 && e.trace_id == "abc"
+        // Pauses of 0.2, 0.4, 0.8, 1.6 and 3.2 seconds, each up to a half shorter or longer.
+        let count = http.ClientStubCtrl.request_count()
+        assert count >= 5 && count <= 8 && std.sys.Clock.now() <= 10_000_000_000 && std.sys.Clock.now() >= 3_000_000_000
+    }
+}
+
+test "an answer that breaks off isn't asked for again" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "application/json")?
+    let cut: http.StubReply = .BodyErr { status: 200, headers, prefix: std.bytes.of_str("{\"ing"), kind: .Transport { detail: "reset" } }
+    // Axiom has stored the events, so a second request would store them again.
+    let (e, sent) = failure(config(), [cut, good()])?
+    assert e.kind == .BadAnswer && e.status == 200 && "$e".contains("reset") && sent == 1
+}
+
+test "a good answer must be JSON" {
+    let (e, _) = failure(config(), [answer(200, [("Content-Type", "text/html")], GOOD)])?
+    assert e.kind == .BadAnswer && "$e" == "cannot decode response with unsupported content type \"text/html\""
+    let (e, _) = failure(config(), [answer(302, [("Location", "http://elsewhere")], "")])?
+    assert e.kind == .BadAnswer && "$e" == "cannot decode response with unsupported content type \"\"" && e.status == 302
+    let (e, _) = failure(config(), [json(200, "")])?
+    assert e.kind == .BadAnswer && e.status == 200 && e.trace_id == "abc"
+}

@@ -1,0 +1,214 @@
+// Ported from https://github.com/axiomhq/axiom-go at fbb150b. MIT license, see LICENSE-axiom-go.
+namespace axiom
+
+/// The most events Axiom takes in one request.
+pub const MAX_BATCH: u64 = 10_000
+
+/// How long events wait in `ingest_channel` for a batch to fill, and how long sending one may take.
+const FLUSH_NS: u64 = 1_000_000_000
+const FLUSH_LIMIT_NS: u64 = 30_000_000_000
+/// After this many failed sends in a row, `ingest_channel` gives up.
+const MAX_FAILURES: u64 = 3
+const INGEST_LIMIT_NS: u64 = 300_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum ContentType {
+    /// An array of objects.
+    Json
+    /// An object per line.
+    Ndjson
+    Csv
+}
+
+/// How data given to `ingest` is compressed already.
+@derive(Copy, Eq, Show)
+pub enum Encoding { Identity, Gzip, Zstd }
+
+pub struct Options {
+    /// The field with an event's time. Empty means `_time`. Axiom uses its own clock for events without the field.
+    pub timestamp_field: str = ""
+    /// How that field is written, as a Go time layout. Empty means that Axiom finds out.
+    pub timestamp_format: str = ""
+    pub csv_delimiter: str = ""
+    /// Fields to add to every event.
+    pub event_labels: Map<str, std.json.Value> = Map.new()
+    /// The columns of a CSV without a header row.
+    pub csv_fields: Vec<str> = []
+}
+
+/// What Axiom did with the events.
+@derive(Eq, Show)
+pub struct Status {
+    pub ingested: u64 = 0
+    /// Axiom can take a request but not all of its events, so check this too.
+    pub failed: u64 = 0
+    pub failures: Vec<Failure> = []
+    pub processed_bytes: u64 = 0
+    /// Axiom's name for the request. Empty from `ingest_channel`, which sends many.
+    pub trace_id: str = ""
+}
+
+/// Why Axiom didn't store an event.
+@derive(Eq, Show, std.Json)
+pub struct Failure {
+    pub timestamp: str = ""
+    pub error: str = ""
+}
+
+/// Adds up everything but the trace IDs.
+pub fn Status.add(mut s: Status, move other: Status) {
+    s.ingested += other.ingested
+    s.failed += other.failed
+    for f in other.failures { s.failures.push(f.clone()) }
+    s.processed_bytes += other.processed_bytes
+}
+
+/// `Status` as Axiom sends it.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Answer {
+    ingested: u64 = 0
+    failed: u64 = 0
+    failures: Option<Vec<Failure>> = .None
+    processed_bytes: u64 = 0
+}
+
+/// Sends `data` to `dataset` as it is.
+pub fn Client.ingest(
+    c: Client, dataset: str, move data: Vec<u8>, content: ContentType, encoding: Encoding = .Identity, options: Options = Options {},
+) -> Status needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.send(dataset, move data, content, encoding, options, INGEST_LIMIT_NS)?
+}
+
+/// Sends `events`, each of which must be an object in JSON. Send at most `MAX_BATCH` at once.
+pub fn Client.ingest_events<T: std.Json>(c: Client, dataset: str, events: [T], options: Options = Options {}) -> Status
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    if events.is_empty() { return Status {} }
+    let lines = std.json.Writer.new()
+    for e in events {
+        lines.value(e)
+        lines.newline()
+    }
+    c.send(dataset, std.compress.zstd.compress(lines.view_of()), .Ndjson, .Zstd, options, INGEST_LIMIT_NS)?
+}
+
+/// Why `ingest_channel` stopped early.
+pub struct ChannelError {
+    /// What was sent before that.
+    pub status: Status
+    pub error: Error
+    /// How many events it had taken from the channel but not sent.
+    pub lost: u64
+}
+
+impl std.Show for ChannelError {
+    fn show(e: ChannelError, mut s: str) { s.push(e.error.message) }
+}
+
+/// Sends events from `events` until it is closed and empty. A batch goes out once it has `batch` events, or a second
+/// after the last one. A batch that fails is kept and sent again, up to three times in a row.
+pub fn Client.ingest_channel<T: std.Json + std.Portable>(
+    c: Client, dataset: str, events: std.sync.Channel<T>, batch: u64 = MAX_BATCH, options: Options = Options {},
+) -> Status needs { http.Client, std.sys.Clock, std.sys.Random } fails { ChannelError } {
+    let size = std.num.clamp(batch, 1, MAX_BATCH)
+    let status = Status {}
+    let lines = std.json.Writer.new()
+    let held: u64 = 0
+    let failures: u64 = 0
+    let tick = std.sys.Clock.now() + FLUSH_NS
+    loop {
+        if std.tasks.scope_cancelled() { fail ChannelError { status, error: cancelled(), lost: held } }
+        let now = std.sys.Clock.now()
+        let closed = false
+        let due = now >= tick
+        if !due && held >= size {
+            // The batch failed. Taking more events would make it larger than Axiom accepts.
+            sleep(std.num.min(tick - now, 50_000_000)) catch { e => fail ChannelError { status, error: e, lost: held } }
+        } else if !due {
+            // Cancelling doesn't wake a waiting channel, so look up now and then.
+            match events.recv_timeout(std.num.min(tick - now, 50_000_000)) {
+                .Ok(e) => {
+                    lines.value(e)
+                    lines.newline()
+                    held += 1
+                    due = held >= size
+                }
+                .Err(.Closed) => closed = true,
+                .Err(.Timeout) => (),
+            }
+        }
+        if !due && !closed { continue }
+        if held > 0 {
+            let body = std.compress.zstd.compress(lines.view_of())
+            match (try c.send(dataset, move body, .Ndjson, .Zstd, options, FLUSH_LIMIT_NS)) {
+                .Ok(sent) => {
+                    status.add(sent)
+                    lines.clear()
+                    held = 0
+                    failures = 0
+                }
+                .Err(e) => {
+                    failures += 1
+                    if failures >= MAX_FAILURES || e.kind == .Cancelled {
+                        let error = Error { message: "failed to ingest events: ${e.message}", ..e }
+                        fail ChannelError { status, error, lost: held }
+                    }
+                    // Closed: try again at once.
+                    if closed { continue }
+                }
+            }
+        }
+        if closed { return status }
+        tick = std.sys.Clock.now() + FLUSH_NS
+    }
+}
+
+fn Client.send(
+    c: Client, dataset: str, move data: Vec<u8>, content: ContentType, encoding: Encoding, options: Options, limit_ns: u64,
+) -> Status needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let url = c.endpoint(dataset)?
+    let query = ""
+    for (name, value) in [
+        ("csv-delimiter", options.csv_delimiter.clone()), ("timestamp-field", options.timestamp_field.clone()),
+        ("timestamp-format", options.timestamp_format.clone()),
+    ] {
+        if value.is_empty() { continue }
+        query.push(if query.is_empty() { "?" } else { "&" })
+        query.push("$name=")
+        std.url.encode_form(mut query, value)
+    }
+    let headers: Vec<(str, str)> = []
+    headers.push(("Content-Type", match content { .Json => "application/json", .Ndjson => "application/x-ndjson", .Csv => "text/csv" }))
+    match encoding { .Identity => (), .Gzip => headers.push(("Content-Encoding", "gzip")), .Zstd => headers.push(("Content-Encoding", "zstd")) }
+    if options.event_labels.len() > 0 { headers.push(("X-Axiom-Event-Labels", std.json.encode(options.event_labels))) }
+    if content == .Csv { headers.push(("X-Axiom-CSV-Fields", std.text.join(options.csv_fields, ","))) }
+    let answer = c.post("$url$query", headers, move data, limit_ns)?
+    let trace_id = answer.header("X-Axiom-Trace-Id") ?? ""
+    let media = media_type(answer.headers)
+    if media != "application/json" {
+        let message = "cannot decode response with unsupported content type \"$media\""
+        fail Error { kind: .BadAnswer, message, status: answer.status, trace_id }
+    }
+    let decoded = std.json.Cursor.new(answer.body).decode<Option<Answer>>() catch {
+        e => fail Error { kind: .BadAnswer, message: e.format(), status: answer.status, trace_id }
+    }
+    let a = decoded ?? Answer {}
+    Status {
+        ingested: a.ingested, failed: a.failed, failures: a.failures ?? [], processed_bytes: a.processed_bytes, trace_id,
+    }
+}
+
+/// Guesses the type of uncompressed `data` from its first character.
+pub fn detect_content_type(data: [u8]) -> ContentType fails { Error } {
+    loop (at: u64 = 0) {
+        if at >= data.len() { fail invalid("couldn't find beginning of supported ingestion format") }
+        let start = std.text.from_utf8_lossy(data[at..std.num.min(at + 4, data.len())])
+        let std.text.Decoded { c, len } = std.text.decode_char(start, 0)
+        if std.text.is_whitespace(c) { continue(at + len) }
+        if c == '[' { return .Json }
+        if c == '{' { return .Ndjson }
+        // A CSV starts with a letter or a quote.
+        if c == '"' || std.text.is_alphabetic(c) { return .Csv }
+        fail invalid("cannot determine content type")
+    }
+}

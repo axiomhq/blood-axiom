@@ -1,0 +1,49 @@
+// These run without a network: a stub answers at once, so they time encoding, compressing and checking the answer.
+namespace axiom.ingest_bench
+
+@derive(std.Json)
+struct Request {
+    _time: str
+    remote_ip: str
+    request: str
+    response: u64
+    bytes: u64
+    agent: str
+}
+
+priv fn send(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let events: Vec<Request> = [Request {
+        _time: "2026-12-24T12:${i / 60 % 60 + 10}:${i % 50 + 10}Z",
+        remote_ip: "93.180.${i * 7 % 256}.${i * 31 % 256}",
+        request: "GET /downloads/product_${i * 13 % 97} HTTP/1.1",
+        response: if i % 9 == 0 { 404 } else { 200 },
+        bytes: i * 7919 % 100_000,
+        agent: "Debian APT-HTTP/1.3 (0.8.16~exp12ubuntu10.21)",
+    } for i in 0..count]
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "application/json") ?? ()
+    let body = std.bytes.of_str("{\"ingested\":$count,\"failed\":0,\"failures\":[],\"processedBytes\":1}")
+    let stub = http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, headers, body }), ..http.ClientStubConfig.empty() }
+    let total = provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(stub) } {
+        send_all(mut b, events) ?? 0
+    }
+    assert total > 0
+    total
+}
+
+priv fn send_all(mut b: std.perf.Bencher, events: [Request]) -> u64
+    needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random } fails { axiom.Error } {
+    let c = axiom.Client.new(axiom.Config { token: "xaat-1" })?
+    let total: u64 = 0
+    while b.step() {
+        total += c.ingest_events("test", events)?.ingested
+        http.ClientStubCtrl.clear_requests()
+    }
+    total
+}
+
+pub fn bench_ingest_1_event(mut b: std.perf.Bencher) -> u64 { send(mut b, 1) }
+
+pub fn bench_ingest_100_events(mut b: std.perf.Bencher) -> u64 { send(mut b, 100) }
+
+pub fn bench_ingest_10000_events(mut b: std.perf.Bencher) -> u64 { send(mut b, 10_000) }

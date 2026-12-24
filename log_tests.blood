@@ -1,0 +1,184 @@
+// Ported from https://github.com/axiomhq/axiom-go at fbb150b. MIT license, see LICENSE-axiom-go.
+namespace axiom.tests
+
+/// Every event that was sent, in order.
+fn events() -> Vec<str> needs { http.ClientStubCtrl } {
+    let all: Vec<str> = []
+    for r in http.ClientStubCtrl.requests() { for l in lines(r) { all.push(l.clone()) } }
+    all
+}
+
+/// Counts what gets through to the logger below.
+layer Below(count: std.sync.Shared<std.sync.Atomic<u64>>): std.Log {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level == .Trace }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, _msg: str, _fields: [std.log.Field]) {
+        let _ = count.with { n => n.fetch_add(1, .Relaxed) }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = open.into_parts() }
+}
+
+fn repeat(count: u64) needs { std.Log } {
+    for i in 0..count { std.Log.info("m", [.Uint("i", i)]) }
+}
+
+test "the environment names a dataset" {
+    provide { std.sys.Env.Test } {
+        assert (try axiom.dataset_from_env()) is .Err(e) && "$e" == "missing dataset name" && e.kind == .Invalid
+        std.sys.Env.Test.set("AXIOM_DATASET", "test")
+        assert axiom.dataset_from_env()? == "test"
+    }
+}
+
+test "an event reads as in Go" {
+    let time = "\"_time\":\"1970-01-01T00:00:01.5Z\""
+    let ctx = std.log.SpanContext { trace_id: std.log.TraceId.from_u64s(1, 2), span_id: std.log.SpanId.from_u64(3), flags: 1 }
+    let below = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move below)
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(good())) } {
+        std.sys.Clock.Test.advance(std.time.millis(1500))
+        let got: u64 = axiom.Client.new(config())?.with_logs("test") { logs =>
+            provide { std.Log = axiom.Log(logs, .Debug), Below(below) } {
+                std.Log.info("my message", [.Str("key", "value"), .Str("error", "this is an error")])
+                std.Log.trace("too low")
+                std.Log.debug("d")
+                std.Log.warn("w")
+                std.Log.error("a \"b\"\n\u{e9}", [.Int("i", -1), .Uint("u", 18_446_744_073_709_551_615), .Float("f", 1.5), .Float("nan", 0.0 / 0.0), .Bool("b", true)])
+                // The last of a name wins, and the event's own fields win over all.
+                std.Log.info("m", [.Int("a", 1), .Str("level", "x"), .Int("a", 2), .Str("msg", "x"), .Str("_time", "x"), .Str("target", "t"), .Str("span_id", "s")])
+                std.Log.log(.Info, "db", "m", [.Str("target", "t"), .Str("span_id", "s")], .Some(ctx))
+                7
+            }
+        }
+        let passed: u64 = below.with { n => n.load(.Relaxed) }
+        assert got == 7 && passed == 7
+        let want: Vec<str> = [
+            "{\"key\":\"value\",\"error\":\"this is an error\",$time,\"level\":\"INFO\",\"msg\":\"my message\"}",
+            "{$time,\"level\":\"DEBUG\",\"msg\":\"d\"}",
+            "{$time,\"level\":\"WARN\",\"msg\":\"w\"}",
+            "{\"i\":-1,\"u\":18446744073709551615,\"f\":1.5,\"nan\":null,\"b\":true,$time,\"level\":\"ERROR\",\"msg\":\"a \\\"b\\\"\\n\u{e9}\"}",
+            "{\"a\":2,\"target\":\"t\",\"span_id\":\"s\",$time,\"level\":\"INFO\",\"msg\":\"m\"}",
+            "{$time,\"level\":\"INFO\",\"msg\":\"m\",\"target\":\"db\",\"trace_id\":\"00000000000000010000000000000002\",\"span_id\":\"0000000000000003\"}",
+        ]
+        std.test.assert_eq("events", std.text.join(events(), "\n"), std.text.join(want, "\n"))
+        assert http.ClientStubCtrl.requests()[0].url == "http://api.axiom.local/v1/datasets/test/ingest"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+fn give_up() needs { std.Log } fails { NotFound } {
+    std.Log.info("last words")
+    fail NotFound {}
+}
+
+test "events are sent when the program fails" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(good())) } {
+        let c = axiom.Client.new(config())?
+        let failed = try {
+            c.with_logs("test") { logs => provide { std.Log.Null, axiom.Log(logs, .Info) } { give_up()? } }
+            false
+        } catch { NotFound { .. } => true }
+        assert failed && events().len() == 1
+    }
+}
+
+test "logging waits when the queue is full" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(good())) } {
+        axiom.Client.new(config())?.with_logs("test") { logs =>
+            provide { std.Log.Null, axiom.Log(logs, .Info) } {
+                scope {
+                    let tasks = [fork { repeat(7_000) } for _ in 0u64..5]
+                    for t in move tasks { t.join_ok() }
+                }
+            }
+        }
+        assert events().len() == 35_000 && std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "without another thread, events are sent at the end" {
+    for (count, sent, want) in [(3u64, 3u64, ""), (10_005, 10_000, "[AXIOM|LOG]lost 5 events\n")] {
+        provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(good())) } {
+            axiom.Client.new(config())?.with_logs("test") { logs => provide { std.Log.Null, axiom.Log(logs, .Info) } { repeat(count) } }
+            assert events().len() == sent
+            std.test.assert_eq("stderr", std.sys.Stdio.Capture.stderr_text()?, want)
+        }
+    }
+}
+
+test "problems go to stderr" {
+    let refused = json(200, "{\"ingested\":0,\"failed\":2,\"failures\":[{\"timestamp\":\"T\",\"error\":\"bad\"},{\"timestamp\":\"U\",\"error\":\"worse\"}]}")
+    for (reply, dataset, want) in [
+        (json(403, "{\"message\":\"no\"}"), "test", "[AXIOM|LOG]failed to ingest events: API error 403: no, lost 2 events\n"),
+        (refused, "test", "[AXIOM|LOG]event at T failed to ingest: bad\n"),
+        (good(), "", "[AXIOM|LOG]failed to ingest events: missing dataset name, lost 2 events\n"),
+    ] {
+        provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(reply.clone())) } {
+            axiom.Client.new(config())?.with_logs(dataset) { logs => provide { std.Log.Null, axiom.Log(logs, .Info) } { repeat(2) } }
+            std.test.assert_eq("stderr", std.sys.Stdio.Capture.stderr_text()?, want)
+        }
+    }
+}
+
+test "every lost event is counted" {
+    let no = json(403, "{\"message\":\"no\"}")
+    for count in [1u64, 10_000, 10_001, 15_000, 25_000] {
+        provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(no.clone())) } {
+            axiom.Client.new(config())?.with_logs("test") { logs => provide { std.Log.Null, axiom.Log(logs, .Info) } { repeat(count) } }
+            let lost: u64 = 0
+            for l in std.sys.Stdio.Capture.stderr_text()?.split("\n") {
+                if l.is_empty() { continue }
+                let start = l.find(", lost ")? + 7
+                lost += std.num.parse_u64(l[start..l.len() - 7])?
+            }
+            assert lost == count
+        }
+    }
+}
+
+/// Lets the time pass until there is a complaint, or gives up.
+fn wait_for_complaint() needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Stdio.CaptureControl } {
+    let nothing: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move nothing)
+    for _ in 0u64..1_000 {
+        if !std.sys.Stdio.Capture.stderr_bytes().is_empty() { return }
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        // Waits on the real clock.
+        let _ = nothing.recv_timeout(5_000_000)
+    }
+}
+
+test "sending goes on after a failure" {
+    let no = json(403, "{\"message\":\"no\"}")
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([no.clone(), no.clone(), no, good()]) } {
+            axiom.Client.new(config())?.with_logs("test") { logs =>
+                provide { std.Log.Null, axiom.Log(logs, .Info) } {
+                    std.Log.info("first")
+                    wait_for_complaint()
+                    std.Log.info("second")
+                }
+            }
+            assert events().len() == 4 && events()[3].contains("second")
+            std.test.assert_eq("stderr", std.sys.Stdio.Capture.stderr_text()?, "[AXIOM|LOG]failed to ingest events: API error 403: no, lost 1 events\n")
+        }
+    }
+}
+
+test "a cancelled scope doesn't stop the program" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(good())) } {
+        let c = axiom.Client.new(config())?
+        scope {
+            let token = std.tasks.scope_token()
+            c.with_logs("test") { logs =>
+                provide { std.Log.Null, axiom.Log(logs, .Info) } {
+                    token.cancel()
+                    wait_for_complaint()
+                    // More than the queue holds.
+                    repeat(10_001)
+                }
+            }
+        }
+        std.test.assert_eq("stderr", std.sys.Stdio.Capture.stderr_text()?, "[AXIOM|LOG]context canceled, lost 0 events\n[AXIOM|LOG]lost 10001 events\n")
+    }
+}

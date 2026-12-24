@@ -1,0 +1,162 @@
+// Ported from https://github.com/axiomhq/axiom-go at fbb150b. MIT license, see LICENSE-axiom-go.
+namespace axiom
+
+/// How many events wait for sending before logging has to wait too.
+const QUEUE: u64 = 10_000
+/// How long to wait for a thread that sends, and before sending goes on after a failure.
+const PATIENCE_NS: u64 = 1_000_000_000
+
+/// Events on their way to Axiom, from `Client.with_logs`. Give them to a `Log` layer.
+pub struct Logs {
+    priv queue: std.sync.Channel<Line>
+    /// Whether a task is sending while the program runs.
+    priv attended: std.sync.Shared<std.sync.Atomic<bool>>
+    /// How many events never got into the queue.
+    priv lost: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// An event that is JSON already.
+struct Line { json: str }
+
+impl std.Json for Line {
+    fn to_json(l: Line, mut out: [u8], mut at: u64) { std.json.put(mut out, mut at, l.json) }
+    // Nothing reads one.
+    fn from_json(_bytes: [u8], mut _at: u64) -> Line fails { std.json.Bad } { Line.absent()? }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Line fails { std.json.Bad } { Line.absent()? }
+    fn absent() -> Line fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "event", found: .Missing } }
+}
+
+/// Reads `AXIOM_DATASET`.
+pub fn dataset_from_env() -> str needs { std.sys.Env } fails { Error } {
+    std.sys.Env.var_non_empty("AXIOM_DATASET") ?? fail invalid("missing dataset name")
+}
+
+/// Runs `body` and sends what it logs to `dataset`. Provide a `Log` layer with the `Logs` inside of `body`. Everything
+/// is sent before this returns, also when `body` fails. Problems with sending go to stderr.
+@inline
+pub fn Client.with_logs<R: ?Discard>(c: Client, dataset: str, options: Options = Options {}, body: Logs -> R from { body } fails E) -> R
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails E {
+    let logs = Logs { queue: std.sync.Channel.new(QUEUE), attended: std.sync.Shared.new_atomic(false), lost: std.sync.Shared.new_atomic(0) }
+    defer release(move logs)
+    let started: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move started)
+    let caller = std.perf.thread_id()
+    scope {
+        let sender = fork { c.attend(dataset, logs, options, started, caller) }
+        defer {
+            logs.queue.close()
+            sender.join_ok()
+            c.finish(dataset, logs, options)
+        }
+        logs.wait(started)
+        body(logs)?
+    }
+}
+
+fn release(move logs: Logs) {
+    let Logs { queue, attended, lost } = move logs
+    std.sync.Channel.release(move queue)
+    std.sync.Shared.release_atomic(move attended)
+    std.sync.Shared.release_atomic(move lost)
+}
+
+/// Waits until a task sends, or until it is clear that none will.
+fn Logs.wait(logs: Logs, started: std.sync.Channel<bool>) {
+    let attended = match started.recv_timeout(PATIENCE_NS) {
+        .Ok(yes) => yes,
+        .Err(_) => {
+            // From now on a task that starts late leaves again.
+            started.close()
+            started.try_recv() is .Ok(yes) && yes
+        }
+    }
+    logs.attended.with { a => a.store(attended, .Release) }
+}
+
+fn Client.attend(c: Client, dataset: str, logs: Logs, options: Options, started: std.sync.Channel<bool>, caller: u64)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    // On the caller's thread, `body` couldn't start before this ends.
+    let apart = std.perf.thread_id() != caller
+    if started.try_send(apart).is_ok() && apart { c.send_logs(dataset, logs, options) }
+}
+
+/// Sends what no task has sent, and says how many events never got into the queue.
+fn Client.finish(c: Client, dataset: str, logs: Logs, options: Options)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !logs.attended.with({ a => a.load(.Acquire) }) { c.send_logs(dataset, logs, options) }
+    let lost = logs.lost.with { n => n.load(.Relaxed) }
+    if lost > 0 { complain("lost $lost events") }
+}
+
+/// Sends events until the queue is closed and empty. Starts again after a failure.
+fn Client.send_logs(c: Client, dataset: str, logs: Logs, options: Options)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    loop {
+        match (try c.ingest_channel(dataset, logs.queue, MAX_BATCH, options)) {
+            .Ok(status) => {
+                for f in status.failures { complain("event at ${f.timestamp} failed to ingest: ${f.error}"); break }
+                return
+            }
+            .Err(e) => {
+                // Nobody will take events from now on, so nobody may wait for that either.
+                if e.error.kind == .Cancelled { logs.queue.close() }
+                let over = logs.queue.is_closed()
+                let left = if over { logs.queue.len() } else { 0 }
+                complain("$e, lost ${e.lost + left} events")
+                if over { return }
+            }
+        }
+        let again = std.sys.Clock.now() + PATIENCE_NS
+        while std.sys.Clock.now() < again && !logs.queue.is_closed() { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+}
+
+fn complain(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str("[AXIOM|LOG]$message\n")) ?? ()
+}
+
+/// Sends events from `min` on to Axiom, and passes everything on to the `std.Log` below it. Spans are only passed on.
+pub layer Log(logs: Logs, min: std.log.Level): std.Log needs { std.Log, std.sys.Clock } {
+    fn enabled(level: std.log.Level, target: str) -> bool { level >= min || std.Log.enabled(level, target) }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level >= min { logs.push(line(std.sys.Clock.wall(), level, target, ctx, msg, fields)) }
+        std.Log.emit(level, target, ctx, msg, fields)
+    }
+    ..
+}
+
+fn Logs.push(logs: Logs, move event: Line) {
+    let kept = if logs.attended.with({ a => a.load(.Acquire) }) { logs.queue.send(move event).is_ok() } else { logs.queue.try_send(move event).is_ok() }
+    if !kept { let _ = logs.lost.with { n => n.fetch_add(1, .Relaxed) } }
+}
+
+fn line(
+    time: std.time.Timestamp, level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field],
+) -> Line {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    for i in 0..fields.len() {
+        let key = fields[i].key()
+        // The last one of a name wins, and what is written below wins over all.
+        let hidden = key is "_time" | "level" | "msg" || (key == "target" && !target.is_empty())
+            || (key is "trace_id" | "span_id" && ctx.is_some()) || fields[i + 1..].any { f => f.key() == key }
+        if hidden { continue }
+        match fields[i] {
+            .Str(_, v) => w.field_str(key, v),
+            .Int(_, v) => w.field_i64(key, v),
+            .Uint(_, v) => w.field_u64(key, v),
+            .Float(_, v) => w.field_f64(key, v),
+            .Bool(_, v) => w.field_bool(key, v),
+        }
+    }
+    w.field_str("_time", std.time.format_rfc3339(time))
+    w.field_str("level", match level { .Trace => "TRACE", .Debug => "DEBUG", .Info => "INFO", .Warn => "WARN", .Error => "ERROR" })
+    w.field_str("msg", msg)
+    if !target.is_empty() { w.field_str("target", target) }
+    if ctx is .Some(c) {
+        w.field_str("trace_id", c.trace_id.to_hex())
+        w.field_str("span_id", c.span_id.to_hex())
+    }
+    w.end_object()
+    Line { json: w.finish() }
+}

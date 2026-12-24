@@ -1,0 +1,326 @@
+// Ported from https://github.com/axiomhq/axiom-go at fbb150b. MIT license, see LICENSE-axiom-go.
+
+/// Sends events to Axiom.
+namespace axiom
+
+const API_URL: str = "https://api.axiom.co"
+
+/// How long to keep retrying a request, and the first pause between two attempts.
+const RETRY_NS: u64 = 10_000_000_000
+const FIRST_PAUSE_NS: u64 = 200_000_000
+
+/// Who sends, and where to.
+pub struct Config {
+    /// An API token (`xaat-`) or a personal token (`xapt-`).
+    pub token: str = ""
+    /// Only for a personal token.
+    pub org_id: str = ""
+    pub url: str = API_URL
+    /// A regional edge domain, such as `eu-central-1.aws.edge.axiom.co`. It needs an API token.
+    pub edge: str = ""
+    /// Like `edge`, but a whole URL, and it wins over `edge`. A path in it replaces `/v1/ingest/DATASET`.
+    pub edge_url: str = ""
+    pub user_agent: str = "blood-axiom/0.1.0"
+    /// Send again for up to 10 seconds if there is no answer or a 5xx. Axiom may then store events twice, when only its
+    /// answer was lost.
+    pub retry: bool = true
+}
+
+/// Reads `AXIOM_TOKEN`, `AXIOM_ORG_ID`, `AXIOM_URL`, `AXIOM_EDGE` and `AXIOM_EDGE_URL`.
+pub fn Config.from_env() -> Config needs { std.sys.Env } {
+    Config {
+        token: std.sys.Env.var_non_empty("AXIOM_TOKEN") ?? "",
+        org_id: std.sys.Env.var_non_empty("AXIOM_ORG_ID") ?? "",
+        url: std.sys.Env.var_non_empty("AXIOM_URL") ?? API_URL,
+        edge: std.sys.Env.var_non_empty("AXIOM_EDGE") ?? "",
+        edge_url: std.sys.Env.var_non_empty("AXIOM_EDGE_URL") ?? "",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// The configuration or an argument is wrong, so nothing was sent.
+    Invalid
+    /// Axiom answered with an error. See `status`.
+    Refused
+    /// A rate or ingest limit is used up. See `limit`.
+    Limited
+    /// No answer came. The events may have arrived all the same.
+    Unanswered
+    /// The answer makes no sense. The events have probably arrived.
+    BadAnswer
+    /// The task scope was cancelled.
+    Cancelled
+}
+
+/// Shows as axiom-go's error text.
+@derive(Eq)
+pub struct Error {
+    pub kind: Kind
+    pub message: str
+    /// The HTTP status, or 0 without an answer.
+    pub status: u16 = 0
+    /// Axiom's name for the request, which its support asks for.
+    pub trace_id: str = ""
+    pub limit: Option<Limit> = .None
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) { s.push(e.message) }
+}
+
+fn invalid(message: str) -> Error { Error { kind: .Invalid, message: message.clone() } }
+
+@derive(Copy, Eq, Show)
+pub enum LimitKind { Ingest, Rate }
+
+/// How much a client may send until `reset`.
+@derive(Eq)
+pub struct Limit {
+    pub kind: LimitKind
+    /// Whose limit it is: `user`, `organization` or `anonymous`. Empty if Axiom doesn't say.
+    pub scope: str
+    pub limit: u64
+    pub remaining: u64
+    pub reset: std.time.Timestamp
+}
+
+/// A checked `Config`. Requests go through the `http.Client` you provide, which decides whether plain `http://` and
+/// private addresses are allowed.
+pub struct Client { priv config: Config }
+
+pub fn Client.new(move config: Config) -> Client fails { Error } {
+    if config.token.is_empty() { fail invalid("missing token") }
+    let personal = config.token.starts_with("xapt-")
+    if !personal && !config.token.starts_with("xaat-") { fail invalid("invalid token") }
+    if personal && config.org_id.is_empty() && config.url == API_URL { fail invalid("missing organization id") }
+    if personal && (!config.edge.is_empty() || !config.edge_url.is_empty()) {
+        fail invalid("personal tokens are not supported for edge ingestion, use an API token (xaat-)")
+    }
+    let _ = parse(config.url)?
+    if !config.edge_url.is_empty() { let _ = parse(config.edge_url)? }
+    if !config.edge.is_empty() { let _ = parse("https://${config.edge}")? }
+    Client { config }
+}
+
+/// A client configured by the environment.
+pub fn Client.from_env() -> Client needs { std.sys.Env } fails { Error } { Client.new(Config.from_env())? }
+
+fn parse(url: str) -> http.Url fails { Error } {
+    http.parse_url(url) catch { _ => fail invalid("parse \"$url\": invalid URI for request") }
+}
+
+/// Where to post events for `dataset`.
+fn Client.endpoint(c: Client, dataset: str) -> str fails { Error } {
+    if dataset is "" | "." | ".." { fail invalid("missing dataset name") }
+    let name = ""
+    std.enc.push_percent(mut name, dataset, .Component)
+    let config = c.config
+    if !config.edge_url.is_empty() {
+        let base = without_query(config.edge_url)
+        let path = parse(base)?.target
+        return if path == "/" { "${origin(base)?}/v1/ingest/$name" } else { base }
+    }
+    if !config.edge.is_empty() { return "https://${config.edge}/v1/ingest/$name" }
+    "${origin(config.url)?}/v1/datasets/$name/ingest"
+}
+
+fn without_query(url: str) -> str {
+    let end = url.find("?") ?? url.len()
+    url[..end].clone()
+}
+
+/// The scheme, host and port of `url`.
+fn origin(url: str) -> str fails { Error } {
+    let u = parse(url)?
+    let scheme = if u.scheme is .Https { "https" } else { "http" }
+    let port = if u.port == http.default_port(u.scheme) { "" } else { ":${u.port}" }
+    "$scheme://${u.host}$port"
+}
+
+/// Posts `body` to `url`, again if that may help, and returns the good answer. Gives up `limit_ns` after the start.
+fn Client.post(c: Client, url: str, headers: [(str, str)], move body: Vec<u8>, limit_ns: u64) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { Error } {
+    let start = std.sys.Clock.now()
+    let request = c.request(url, headers, move body) catch { e => fail invalid("invalid header: $e") }
+    let pause = FIRST_PAUSE_NS
+    loop {
+        let left_ms = (limit_ns - std.num.min(std.sys.Clock.now() - start, limit_ns)) / 1_000_000
+        // Zero would mean no limit at all.
+        let ms = std.num.max(left_ms, 1)
+        request.timeout = http.ClientTimeout {
+            connect_ms: std.num.min(ms, 30_000), headers_ms: std.num.min(ms, 120_000), total_ms: ms, idle_ms: 0,
+        }
+        let failed = match (try attempt(request)) {
+            .Ok(answer) => return answer,
+            .Err(e) => e,
+        }
+        if !failed.again || !c.config.retry { fail failed.error }
+        // Half to one and a half times the pause, so that many clients don't come back at once.
+        let word = std.sys.Random.bytes(8) catch { _ => fail failed.error }
+        let nap = pause / 2 + std.bytes.load_u64_le(word, 0) % (pause + 1)
+        if std.sys.Clock.now() - start + nap > std.num.min(RETRY_NS, limit_ns) {
+            // axiom-go forgets what the last answer said.
+            if failed.error.status == 0 { fail failed.error }
+            fail Error { message: "got status code ${failed.error.status}", ..failed.error }
+        }
+        sleep(nap)?
+        pause *= 2
+    }
+}
+
+fn cancelled() -> Error { Error { kind: .Cancelled, message: "context canceled" } }
+
+fn sleep(ns: u64) needs { std.sys.Clock } fails { Error } {
+    let left = ns
+    // Cancelling doesn't wake a sleeping clock, so look up now and then.
+    while left > 0 {
+        if std.tasks.scope_cancelled() { fail cancelled() }
+        let nap = std.num.min(left, 5_000_000)
+        std.sys.Clock.sleep(std.time.nanos(nap))
+        left -= nap
+    }
+    if std.tasks.scope_cancelled() { fail cancelled() }
+}
+
+fn Client.request(c: Client, url: str, headers: [(str, str)], move body: Vec<u8>) -> http.ClientRequest
+    fails { http.InvalidHeader } {
+    let request = http.ClientRequest.post(url)
+        .with_bytes_body(move body)
+        // An answer names every event that failed.
+        .with_max_response_bytes(64 << 20)
+        .with_bearer(c.config.token)?
+        .with_header("Accept", "application/json")?
+        .with_header("User-Agent", c.config.user_agent)?
+    if c.config.token.starts_with("xapt-") && !c.config.org_id.is_empty() {
+        request = request.with_header("X-Axiom-Org-Id", c.config.org_id)?
+    }
+    for h in headers { request = request.with_header(h.0, h.1)? }
+    request
+}
+
+/// How one attempt failed, and whether another may work.
+struct Attempt { error: Error, again: bool = false }
+
+fn attempt(request: http.ClientRequest) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Attempt } {
+    let opened = http.Client.open(request) catch { e => fail unanswered(e, .Unanswered) }
+    let (status, headers, body) = opened.into_parts()
+    defer http.Client.close_body_quiet(move body)
+    let trace_id = headers.get("X-Axiom-Trace-Id") ?? ""
+    let data: Vec<u8> = []
+    loop {
+        let chunk = http.Client.read_body(mut body, 1 << 20) catch {
+            e => {
+                // Axiom has taken the events by now, so another attempt would store them twice.
+                if status < 500 { fail Attempt { error: Error { status, trace_id, ..unanswered(e, .BadAnswer).error } } }
+                break
+            }
+        }
+        data.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    if status >= 400 { fail Attempt { error: refused(status, headers, data, trace_id), again: status >= 500 } }
+    http.ClientResponse { status, headers, body: data }
+}
+
+fn unanswered(e: http.ClientError, kind: Kind) -> Attempt {
+    if e is .Request { kind: .Cancelled, .. } { return Attempt { error: cancelled() } }
+    let message = e.describe()
+    if e is .Request { kind: why, .. } {
+        match why {
+            .Connect { .. } | .Dns { .. } | .Timeout { .. } | .Transport { .. } | .BodyRead { .. } =>
+                return Attempt { error: Error { kind, message }, again: true },
+            // The client you provided refuses to send this.
+            .Insecure | .InvalidUrl { .. } | .InvalidHeader { .. } => return Attempt { error: invalid(message) },
+            _ => (),
+        }
+    }
+    Attempt { error: Error { kind, message } }
+}
+
+/// The body of an error.
+@derive(std.Json)
+struct Refusal { message: Option<str> = .None }
+
+fn refused(status: u16, headers: http.ClientHeaders, body: [u8], trace_id: str) -> Error needs { std.sys.Clock } {
+    let message = reason(status)
+    if media_type(headers) == "application/json" {
+        let refusal = std.json.Cursor.new(body).decode<Option<Refusal>>() catch {
+            e => return Error { kind: .Refused, message: "error decoding $status error response: ${e.format()}", status, trace_id: trace_id.clone() }
+        }
+        if (refusal ?? Refusal {}).message is .Some(m) {
+            message = if m.is_empty() { std.text.from_utf8_lossy(body).replace("\n", " ") } else { m.clone() }
+        }
+        if status == 429 || status == 430 {
+            if read_limit(headers) is .Some(limit) {
+                let wait = go_seconds((limit.reset.ns - std.sys.Clock.wall().ns) / 1_000_000_000)
+                let name = if limit.kind == .Ingest { "ingest" } else { "rate" }
+                return Error {
+                    kind: .Limited, message: "$name limit exceeded: try again in $wait", status,
+                    trace_id: trace_id.clone(), limit: .Some(limit),
+                }
+            }
+        }
+    }
+    Error { kind: .Refused, message: "API error $status: $message", status, trace_id: trace_id.clone() }
+}
+
+/// Go's name for a status. Blood's has none for some and others for a few.
+fn reason(status: u16) -> str {
+    match status {
+        402 => "Payment Required",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        412 => "Precondition Failed",
+        413 => "Request Entity Too Large",
+        414 => "Request URI Too Long",
+        416 => "Requested Range Not Satisfiable",
+        418 => "I'm a teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        451 => "Unavailable For Legal Reasons",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
+        _ => http.reason(status).clone(),
+    }
+}
+
+/// The Content-Type without its parameters.
+fn media_type(headers: http.ClientHeaders) -> str {
+    let value = headers.get("Content-Type") ?? ""
+    let end = value.find(";") ?? value.len()
+    std.text.ascii_lower_str(value[..end].trim())
+}
+
+fn read_limit(headers: http.ClientHeaders) -> Option<Limit> {
+    for (kind, prefix) in [(LimitKind.Ingest, "X-IngestLimit"), (.Rate, "X-RateLimit")] {
+        let scope = headers.get("$prefix-Scope") ?? ""
+        let .Some(limit) = headers.get("$prefix-Limit") else { continue }
+        let .Some(remaining) = headers.get("$prefix-Remaining") else { continue }
+        let .Some(reset) = headers.get("$prefix-Reset") else { continue }
+        return .Some(Limit {
+            kind, scope,
+            limit: std.num.parse_u64(limit) ?? 0,
+            remaining: std.num.parse_u64(remaining) ?? 0,
+            reset: std.time.Timestamp { ns: std.num.min(std.num.parse_u64(reset) ?? 0, 9_000_000_000).to_i64() * 1_000_000_000 },
+        })
+    }
+    .None
+}
+
+/// Whole seconds as Go prints a duration, such as `1h0m5s`.
+fn go_seconds(seconds: i64) -> str {
+    let sign = if seconds < 0 { "-" } else { "" }
+    let s = std.num.max(seconds, -seconds)
+    if s >= 3600 { return "$sign${s / 3600}h${s / 60 % 60}m${s % 60}s" }
+    if s >= 60 { return "$sign${s / 60}m${s % 60}s" }
+    "$sign${s}s"
+}

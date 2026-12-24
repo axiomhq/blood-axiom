@@ -1,0 +1,259 @@
+// Ported from https://github.com/axiomhq/axiom-go at fbb150b. MIT license, see LICENSE-axiom-go.
+namespace axiom.tests
+
+@derive(std.Json)
+struct Event {
+    time: str = "17/May/2015:08:05:32 +0000"
+    request: str = "GET /downloads/product_1 HTTP/1.1"
+    response: u64 = 304
+}
+
+const EVENT: str = "{\"time\":\"17/May/2015:08:05:32 +0000\",\"request\":\"GET /downloads/product_1 HTTP/1.1\",\"response\":304}\n"
+
+/// Counts the events in each request, answers as Axiom does, and takes `seconds` for it. The first `failures` requests
+/// are refused with a 503.
+layer Server(failures: u64, seconds: i64): http.Client needs { http.Client, http.ClientStubCtrl, std.sys.Clock } {
+    let at: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sys.Clock.sleep(std.time.seconds(seconds))
+        let i = at.with { mut n => { n += 1; n } }
+        let n = lines(req).len()
+        let reply = if i <= failures { answer(503, [], "") } else { json(200, "{\"ingested\":$n,\"failed\":0,\"failures\":null,\"processedBytes\":${n * 630}}") }
+        http.ClientStubCtrl.set_default_reply(.Some(reply))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+/// The events in `r`, one per line.
+fn lines(r: http.ClientRequest) -> Vec<str> {
+    let .Bytes { data } = r.body else { return [] }
+    let plain = std.compress.zstd.decompress(data, 1 << 30) ?? []
+    let text = std.text.from_utf8(plain) ?? ""
+    [l.clone() for l in text.split("\n") if !l.is_empty()]
+}
+
+fn no_retry() -> axiom.Config { axiom.Config { retry: false, ..config() } }
+
+test "raw data is sent as it is, with its options" {
+    let reply = json(200, "{\"ingested\":2,\"failed\":1,\"failures\":[{\"timestamp\":\"2026-12-24T12:00:00Z\",\"error\":\"bad\"}],\"processedBytes\":630,\"blocksCreated\":0,\"walLength\":2}")
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(reply)) } {
+        let labels: Map<str, std.json.Value> = Map.new()
+        labels.insert("region", .Str { value: "eu-west-1" })
+        labels.insert("instance", std.json.Value.from_u64(1))
+        labels.insert("city", .Str { value: "Kairo\n\u{e9}" })
+        let options = axiom.Options {
+            timestamp_field: "time", timestamp_format: "2/Jan/2006:15:04:05 +0000", csv_delimiter: ";", event_labels: labels,
+        }
+        let c = axiom.Client.new(config())?
+        let got = c.ingest("test", std.bytes.of_str("[{\"a\":1}]"), .Json, .Identity, options)?
+        assert got == axiom.Status {
+            ingested: 2, failed: 1, failures: [axiom.Failure { timestamp: "2026-12-24T12:00:00Z", error: "bad" }],
+            processed_bytes: 630, trace_id: "abc",
+        }
+        let r = http.ClientStubCtrl.requests()[0].clone()
+        assert r.method == .Post && r.body is .Bytes { data } && data == std.bytes.of_str("[{\"a\":1}]")
+        assert r.url.ends_with("?csv-delimiter=%3B&timestamp-field=time&timestamp-format=2%2FJan%2F2006%3A15%3A04%3A05+%2B0000")
+        assert r.headers.get("Content-Type") == .Some("application/json") && r.headers.get("Content-Encoding").is_none()
+        assert r.headers.get("X-Axiom-CSV-Fields").is_none()
+        std.test.assert_eq("labels", r.headers.get("X-Axiom-Event-Labels") ?? "", "{\"region\":\"eu-west-1\",\"instance\":1,\"city\":\"Kairo\\n\u{e9}\"}")
+        for (content, encoding, want_type, want_encoding) in [
+            (axiom.ContentType.Ndjson, axiom.Encoding.Gzip, "application/x-ndjson", "gzip"), (.Csv, .Zstd, "text/csv", "zstd"),
+        ] {
+            let _ = c.ingest("test", [1], content, encoding, axiom.Options { csv_fields: ["a", "b"] })?
+            let sent = http.ClientStubCtrl.requests()
+            let h = sent[sent.len() - 1].headers.clone()
+            assert (h.get("Content-Type") ?? "") == want_type && (h.get("Content-Encoding") ?? "") == want_encoding
+            assert (h.get("X-Axiom-CSV-Fields") ?? "") == (if content == .Csv { "a,b" } else { "" })
+            assert h.get("X-Axiom-Event-Labels").is_none() && !sent[sent.len() - 1].url.contains("?")
+        }
+    }
+}
+
+test "events travel as compressed lines" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Server(1, 0) } {
+            let c = axiom.Client.new(config())?
+            assert c.ingest_events("test", [Event {}, Event {}])? == axiom.Status { ingested: 2, processed_bytes: 1260, trace_id: "abc" }
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 2 && sent[0].body == sent[1].body
+            assert sent[1].headers.get("Content-Type") == .Some("application/x-ndjson") && sent[1].headers.get("Content-Encoding") == .Some("zstd")
+            assert sent[1].body is .Bytes { data } && std.compress.zstd.decompress(data, 1 << 20)? == std.bytes.of_str("$EVENT$EVENT")
+            // Without events there is nothing to send.
+            let none: Vec<Event> = []
+            assert c.ingest_events("test", none)? == axiom.Status {} && http.ClientStubCtrl.request_count() == 2
+            // Events without a fixed shape.
+            let _ = c.ingest_events("test", [std.json.Value.parse("{\"a\":[1,null]}")?])?
+            assert lines(http.ClientStubCtrl.requests()[2]) == ["{\"a\":[1,null]}"]
+        }
+    }
+}
+
+test "each attempt gets the time that is left" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Server(100, 4) } {
+            let c = axiom.Client.new(config())?
+            assert (try c.ingest_events("test", [Event {}])).is_err()
+            let first = [r.timeout.total_ms for r in http.ClientStubCtrl.requests()]
+            // Attempts take 4 seconds here, and none starts more than 10 seconds after the first.
+            assert first.len() == 3 && first[0] == 300_000 && first[1] <= 295_900 && first[1] >= 295_700
+            http.ClientStubCtrl.clear_requests()
+            let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move events)
+            produce(events, 1, 0)
+            assert (try c.ingest_channel("test", events)).is_err()
+            let batch = [r.timeout.total_ms for r in http.ClientStubCtrl.requests()]
+            assert batch.len() == 9 && batch[0] == 30_000 && batch[1] <= 25_900 && batch[3] == 30_000
+        }
+    }
+}
+
+test "statuses add up" {
+    let s = axiom.Status { ingested: 2, failed: 1, failures: [axiom.Failure { error: "I am an error" }], processed_bytes: 1024, trace_id: "a" }
+    s.add(axiom.Status { ingested: 3, failed: 1, failures: [axiom.Failure { error: "I am another error" }], processed_bytes: 1024, trace_id: "b" })
+    assert s.ingested == 5 && s.failed == 2 && s.processed_bytes == 2048 && s.trace_id == "a"
+    assert [f.error.clone() for f in s.failures] == ["I am an error", "I am another error"]
+}
+
+/// Sends `count` events with a pause between them, then closes.
+fn produce(events: std.sync.Channel<Event>, count: u64, pause_ms: i64) needs { std.sys.Clock } {
+    for i in 0..count {
+        if i > 0 { std.sys.Clock.sleep(std.time.millis(pause_ms)) }
+        let _ = events.send(Event {})
+    }
+    events.close()
+}
+
+/// How many events each request had.
+fn batches() -> Vec<u64> needs { http.ClientStubCtrl } { [lines(r).len() for r in http.ClientStubCtrl.requests()] }
+
+test "a batch leaves when it is full, or at the end" {
+    let cases: Vec<(u64, u64, u64, Vec<u64>)> = [
+        (2, 10_000, 0, [2]), (2, 1, 0, [1, 1]), (5, 2, 0, [2, 2, 1]), (0, 10, 0, []),
+        // Axiom's limit holds whatever is asked for.
+        (10_001, 50_000, 0, [10_000, 1]),
+        // A failed batch is sent again, but never grows past its size.
+        (4, 2, 2, [2, 2, 2, 2]),
+    ]
+    for (count, batch, failures, want) in cases {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Server(failures, 0) } {
+                let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+                defer std.sync.Channel.release(move events)
+                produce(events, count, 0)
+                let status = axiom.Client.new(no_retry())?.ingest_channel("test", events, batch)?
+                assert status == axiom.Status { ingested: count, processed_bytes: count * 630 }
+                assert batches() == want
+                // Only a failure is worth waiting for.
+                assert (std.sys.Clock.now() < 1_000_000_000) == (failures == 0)
+            }
+        }
+    }
+}
+
+test "a batch leaves after a second" {
+    // This one runs on the real clock, which waiting on a channel always uses.
+    for (pause_ms, failures, want) in [(1250i64, 0u64, 1u64), (1600, 1, 2)] {
+        provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Server(failures, 0) } {
+                let c = axiom.Client.new(no_retry())?
+                let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+                defer std.sync.Channel.release(move events)
+                scope {
+                    let producer = fork { produce(events, 2, pause_ms) }
+                    let got = try c.ingest_channel("test", events)
+                    producer.join_ok()
+                    assert got is .Ok(status) && status.ingested == 2
+                }
+                // A batch that failed is kept for the next one.
+                assert batches() == [1, want]
+            }
+        }
+    }
+}
+
+test "the last batch gets three tries" {
+    for (batch, failures, want_requests, good) in [(2u64, 0u64, 1u64, true), (2, 1, 2, true), (2, 2, 3, true), (2, 3, 3, false), (1, 4, 3, false)] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { Server(failures, 0) } {
+                let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+                defer std.sync.Channel.release(move events)
+                let _ = events.send(Event {})
+                events.close()
+                let got = try axiom.Client.new(no_retry())?.ingest_channel("test", events, batch)
+                assert http.ClientStubCtrl.request_count() == want_requests && got.is_ok() == good
+                if got is .Err(e) {
+                    assert e.lost == 1 && e.status.ingested == 0 && e.error.status == 503
+                    assert "$e" == "failed to ingest events: API error 503: Service Unavailable"
+                }
+            }
+        }
+    }
+}
+
+test "only failures in a row count" {
+    let refused = answer(503, [], "")
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([refused.clone(), refused.clone(), good(), refused.clone(), refused, good()]) } {
+            let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move events)
+            produce(events, 2, 0)
+            assert axiom.Client.new(no_retry())?.ingest_channel("test", events, 1)?.ingested == 2
+        }
+    }
+}
+
+test "what was sent before a failure still counts" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Script([json(200, "{\"ingested\":2}"), json(403, "{\"message\":\"no\"}")]) } {
+            let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move events)
+            for _ in 0u64..3 { let _ = events.send(Event {}) }
+            events.close()
+            let got = try axiom.Client.new(config())?.ingest_channel("test", events, 2)
+            assert got is .Err(e) && e.status.ingested == 2 && e.lost == 1 && e.error.status == 403
+        }
+    }
+}
+
+fn cancel_after(ms: i64, scope_token: std.tasks.CancelToken) needs { std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+    scope_token.cancel()
+}
+
+test "a cancelled scope stops the channel and sends nothing" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Server(0, 0) } {
+            let c = axiom.Client.new(config())?
+            let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move events)
+            let _ = events.send(Event {})
+            let start = std.sys.Clock.now()
+            scope {
+                let token = std.tasks.scope_token()
+                let stop = fork { cancel_after(100, token) }
+                let got = try c.ingest_channel("test", events)
+                assert got is .Err(e) && e.error.kind == .Cancelled && e.lost == 1 && "$e" == "context canceled"
+                stop.join_ok()
+            }
+            assert http.ClientStubCtrl.request_count() == 0 && std.sys.Clock.now() - start < 900_000_000
+        }
+    }
+}
+
+test "the content type shows in the first character" {
+    for (text, want) in [
+        ("[{\"a\":\"b\"}, {\"c\":\"d\"}]", axiom.ContentType.Json), ("{\"a\":\"b\"}", .Ndjson), ("{\"a\":\"b\"}\n{\"c\":\"d\"}", .Ndjson),
+        ("Year,Make\n1997,Ford", .Csv), ("\"Year\",Make", .Csv), ("\u{dc}ber,b", .Csv), (" \n\t\u{a0}\u{3000}[1]", .Json),
+    ] {
+        assert axiom.detect_content_type(std.bytes.of_str(text))? == want
+    }
+    for (text, want) in [
+        ("", "couldn't find beginning of supported ingestion format"), (" \n", "couldn't find beginning of supported ingestion format"),
+        ("123", "cannot determine content type"), ("\u{feff}a", "cannot determine content type"),
+    ] {
+        let got = try axiom.detect_content_type(std.bytes.of_str(text))
+        assert got is .Err(e) && "$e" == want && e.kind == .Invalid
+    }
+    assert (try axiom.detect_content_type([0xff, 'a'])).is_err()
+}
