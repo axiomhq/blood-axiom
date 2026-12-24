@@ -125,7 +125,7 @@ pub fn Client.ingest_channel<T: std.Json + std.Portable>(
             // The batch failed. Taking more events would make it larger than Axiom accepts.
             sleep(std.num.min(tick - now, 50_000_000)) catch { e => fail ChannelError { status, error: e, lost: held } }
         } else if !due {
-            // Cancelling doesn't wake a waiting channel, so look up now and then.
+            // Cancelling may not wake a waiting channel, so look up now and then.
             match events.recv_timeout(std.num.min(tick - now, 50_000_000)) {
                 .Ok(e) => {
                     lines.value(e)
@@ -133,7 +133,8 @@ pub fn Client.ingest_channel<T: std.Json + std.Portable>(
                     held += 1
                     due = held >= size
                 }
-                .Err(.Closed) => closed = true,
+                // Since Blood 0.0.22 a cancelled scope gets this answer too, whatever is left in the channel.
+                .Err(.Closed) => closed = !std.tasks.scope_cancelled(),
                 .Err(.Timeout) => (),
             }
         }

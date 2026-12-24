@@ -6,7 +6,7 @@ Send events and logs from [Blood](https://github.com/anomalyco/blood) programs t
 
 ## Try it
 
-You need an Axiom dataset and an API token that may ingest into it.
+You need Blood 0.0.22, an Axiom dataset, and an API token that may ingest into it.
 
 1. Make a project: `blood new app && cd app`
 2. Replace `package.blood` with this:
@@ -15,7 +15,7 @@ You need an Axiom dataset and an API token that may ingest into it.
    Package {
        name: "app"
        deps: [
-           Dep { name: "axiom", source: .Git { url: "https://github.com/axiomhq/blood-axiom.git", tag: "v0.1.1" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+           Dep { name: "axiom", source: .Git { url: "https://github.com/axiomhq/blood-axiom.git", tag: "v0.1.2" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
            Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
        ]
        grants: [
