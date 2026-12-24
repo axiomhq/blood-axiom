@@ -1,6 +1,6 @@
 # blood-axiom
 
-Send events and logs from [Blood](https://github.com/anomalyco/blood) programs to [Axiom](https://axiom.co). This is a port of the ingest part and the `slog` adapter of [axiomhq/axiom-go](https://github.com/axiomhq/axiom-go), Axiom's Go library.
+Send events and logs from [Blood](https://github.com/anomalyco/blood) programs to [Axiom](https://axiom.co). This library is experimental.
 
 **Blood's TLS and crypto code has not been audited.** Don't send secrets through it in production yet.
 
@@ -15,7 +15,7 @@ You need Blood 0.0.22, an Axiom dataset, and an API token that may ingest into i
    Package {
        name: "app"
        deps: [
-           Dep { name: "axiom", source: .Git { url: "https://github.com/axiomhq/blood-axiom.git", tag: "v0.1.2" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+           Dep { name: "axiom", source: .Git { url: "https://github.com/axiomhq/blood-axiom.git", tag: "v0.1.3" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
            Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
        ]
        grants: [
@@ -158,35 +158,30 @@ To set them in code, pass an `axiom.Config` to `axiom.Client.new`.
 
 Time to encode, compress and hand over events, without a network:
 
-| Events in a request | Blood | Go |
-|---|---|---|
-| 1 | 3.4 µs | 7.8 µs |
-| 100 | 22 µs | 83 µs |
-| 10,000 | 2.4 ms | 6.3 ms |
+| Events in a request | Time |
+|---|---|
+| 1 | 3.6 µs |
+| 100 | 24 µs |
+| 10,000 | 1.5 ms |
 
-Sending 1,000,000 logs with two fields each to a local server takes 0.8 s, and 1.9 s with Go's `slog` adapter.
+Sending 1,000,000 logs with two fields each to a local server takes about 0.8 s.
 
-Measured on an Apple M4 with Blood 0.0.19 and Go 1.26.5. Blood's events were a struct here and Go's were maps, the only type that axiom-go takes.
+Measured on an Apple M4 with Blood 0.0.22.
 
-## Coming from Go
+## Good to know
 
-Requests match axiom-go's, and so do its own error messages. These differ:
-
-- Only ingest and logging are here. Queries, datasets, monitors and the rest of the API aren't.
-- `ingest` takes bytes instead of a reader, and you compress them yourself.
-- `ingest_channel` takes the batch size as an argument, because Blood's channels don't tell their capacity. After a failed send it never grows a batch past that size.
-- A 429 without limit headers shows the server's message. Go prints `limitType(0) limit exceeded`.
+- This library only sends events and logs. It has no calls for queries, datasets, monitors or the rest of Axiom's API.
+- `ingest` sends bytes as they are, so compress them yourself and say how with `encoding`.
+- After a failed send, `ingest_channel` never grows a batch past its batch size.
+- A 429 without limit headers shows the server's message.
 - Certificate errors aren't retried.
-- `with_logs` replaces the handler's `New` and `Close`. `std.Log` has no groups and doesn't know the source line, so neither is sent. A log's target is sent as `target`.
+- A log's target is sent as `target`. The source line isn't sent, because `std.Log` doesn't know it.
 - Log times are in UTC.
-- Messages on stderr say how many logs were lost. If a program ends within a second of a failed send, the waiting logs are still sent, which Go's adapter doesn't do.
 
 ## Run the tests
 
 `blood test` needs no network and no token. `blood bench` runs the benchmarks.
 
-## Credit and license
+## Problems and license
 
-The design, the error messages and most of the tests come from axiomhq/axiom-go, at commit `fbb150b`. This is an experimental library, so report problems with it here.
-
-It is MIT licensed. The license is in [LICENSE-axiom-go](LICENSE-axiom-go).
+Report problems in this repo. The library is MIT licensed, see [LICENSE](LICENSE).

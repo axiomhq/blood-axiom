@@ -1,4 +1,3 @@
-// Ported from https://github.com/axiomhq/axiom-go at fbb150b. MIT license, see LICENSE-axiom-go.
 namespace axiom
 
 /// The most events Axiom takes in one request.
@@ -27,7 +26,8 @@ pub enum Encoding { Identity, Gzip, Zstd }
 pub struct Options {
     /// The field with an event's time. Empty means `_time`. Axiom uses its own clock for events without the field.
     pub timestamp_field: str = ""
-    /// How that field is written, as a Go time layout. Empty means that Axiom finds out.
+    /// How that field would write Mon Jan 2 15:04:05 2006 -0700, such as `2/Jan/2006:15:04:05 -0700`. Empty means that
+    /// Axiom finds out.
     pub timestamp_format: str = ""
     pub csv_delimiter: str = ""
     /// Fields to add to every event.

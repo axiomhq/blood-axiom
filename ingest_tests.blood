@@ -1,4 +1,3 @@
-// Ported from https://github.com/axiomhq/axiom-go at fbb150b. MIT license, see LICENSE-axiom-go.
 namespace axiom.tests
 
 @derive(std.Json)

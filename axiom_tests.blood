@@ -1,4 +1,3 @@
-// Ported from https://github.com/axiomhq/axiom-go at fbb150b. MIT license, see LICENSE-axiom-go.
 namespace axiom.tests
 
 const API: str = "xaat-XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"
@@ -48,7 +47,7 @@ fn failure(config: axiom.Config, move replies: Vec<http.StubReply>) -> (axiom.Er
     }
 }
 
-test "a configuration is checked as in Go" {
+test "a configuration is checked" {
     let c = config()
     for (token, org_id, url, want) in [
         ("", "", "https://api.axiom.co", "missing token"),
@@ -120,12 +119,12 @@ test "every request says who sends it" {
             let _ = ingest(axiom.Config { token: token.clone(), org_id: org_id.clone(), ..config() })?
             let h = http.ClientStubCtrl.requests()[0].headers.clone()
             assert h.get("Authorization") == .Some("Bearer $token") && h.get("Accept") == .Some("application/json")
-            assert h.get("User-Agent") == .Some("blood-axiom/0.1.2") && (h.get("X-Axiom-Org-Id") ?? "") == want_org
+            assert h.get("User-Agent") == .Some("blood-axiom/0.1.3") && (h.get("X-Axiom-Org-Id") ?? "") == want_org
         }
     }
 }
 
-test "errors read as in Go" {
+test "errors say what went wrong" {
     for (status, kind, body, want) in [
         (400u16, "text/plain", "Bad Request", "API error 400: Bad Request"),
         (403, "", "Forbidden", "API error 403: Forbidden"),

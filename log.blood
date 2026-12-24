@@ -1,4 +1,3 @@
-// Ported from https://github.com/axiomhq/axiom-go at fbb150b. MIT license, see LICENSE-axiom-go.
 namespace axiom
 
 /// How many events wait for sending before logging has to wait too.

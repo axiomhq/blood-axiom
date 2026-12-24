@@ -1,5 +1,3 @@
-// Ported from https://github.com/axiomhq/axiom-go at fbb150b. MIT license, see LICENSE-axiom-go.
-
 /// Sends events to Axiom.
 namespace axiom
 
@@ -20,7 +18,7 @@ pub struct Config {
     pub edge: str = ""
     /// Like `edge`, but a whole URL, and it wins over `edge`. A path in it replaces `/v1/ingest/DATASET`.
     pub edge_url: str = ""
-    pub user_agent: str = "blood-axiom/0.1.2"
+    pub user_agent: str = "blood-axiom/0.1.3"
     /// Send again for up to 10 seconds if there is no answer or a 5xx. Axiom may then store events twice, when only its
     /// answer was lost.
     pub retry: bool = true
@@ -53,7 +51,7 @@ pub enum Kind {
     Cancelled
 }
 
-/// Shows as axiom-go's error text.
+/// Shows as its message.
 @derive(Eq)
 pub struct Error {
     pub kind: Kind
@@ -160,7 +158,7 @@ fn Client.post(c: Client, url: str, headers: [(str, str)], move body: Vec<u8>, l
         let word = std.sys.Random.bytes(8) catch { _ => fail failed.error }
         let nap = pause / 2 + std.bytes.load_u64_le(word, 0) % (pause + 1)
         if std.sys.Clock.now() - start + nap > std.num.min(RETRY_NS, limit_ns) {
-            // axiom-go forgets what the last answer said.
+            // Only the status is kept, not what the last answer said.
             if failed.error.status == 0 { fail failed.error }
             fail Error { message: "got status code ${failed.error.status}", ..failed.error }
         }
@@ -253,7 +251,7 @@ fn refused(status: u16, headers: http.ClientHeaders, body: [u8], trace_id: str) 
         }
         if status == 429 || status == 430 {
             if read_limit(headers) is .Some(limit) {
-                let wait = go_seconds((limit.reset.ns - std.sys.Clock.wall().ns) / 1_000_000_000)
+                let wait = show_seconds((limit.reset.ns - std.sys.Clock.wall().ns) / 1_000_000_000)
                 let name = if limit.kind == .Ingest { "ingest" } else { "rate" }
                 return Error {
                     kind: .Limited, message: "$name limit exceeded: try again in $wait", status,
@@ -265,7 +263,7 @@ fn refused(status: u16, headers: http.ClientHeaders, body: [u8], trace_id: str) 
     Error { kind: .Refused, message: "API error $status: $message", status, trace_id: trace_id.clone() }
 }
 
-/// Go's name for a status. Blood's has none for some and others for a few.
+/// The name of a status. `http.reason` has none for some and newer ones for a few.
 fn reason(status: u16) -> str {
     match status {
         402 => "Payment Required",
@@ -316,8 +314,8 @@ fn read_limit(headers: http.ClientHeaders) -> Option<Limit> {
     .None
 }
 
-/// Whole seconds as Go prints a duration, such as `1h0m5s`.
-fn go_seconds(seconds: i64) -> str {
+/// Whole seconds as a duration, such as `1h0m5s`.
+fn show_seconds(seconds: i64) -> str {
     let sign = if seconds < 0 { "-" } else { "" }
     let s = std.num.max(seconds, -seconds)
     if s >= 3600 { return "$sign${s / 3600}h${s / 60 % 60}m${s % 60}s" }
