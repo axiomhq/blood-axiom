@@ -15,7 +15,7 @@ You need an Axiom dataset and an API token that may ingest into it.
    Package {
        name: "app"
        deps: [
-           Dep { name: "axiom", source: .Git { url: "https://github.com/seiflotfy/blood-axiom.git", tag: "v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+           Dep { name: "axiom", source: .Git { url: "https://github.com/axiomhq/blood-axiom.git", tag: "v0.1.1" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
            Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
        ]
        grants: [
@@ -187,6 +187,6 @@ Requests match axiom-go's, and so do its own error messages. These differ:
 
 ## Credit and license
 
-The design, the error messages and most of the tests come from axiomhq/axiom-go, at commit `fbb150b`. Axiom has no part in this port, so report problems with it here.
+The design, the error messages and most of the tests come from axiomhq/axiom-go, at commit `fbb150b`. This is an experimental library, so report problems with it here.
 
 It is MIT licensed. The license is in [LICENSE-axiom-go](LICENSE-axiom-go).

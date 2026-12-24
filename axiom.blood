@@ -20,7 +20,7 @@ pub struct Config {
     pub edge: str = ""
     /// Like `edge`, but a whole URL, and it wins over `edge`. A path in it replaces `/v1/ingest/DATASET`.
     pub edge_url: str = ""
-    pub user_agent: str = "blood-axiom/0.1.0"
+    pub user_agent: str = "blood-axiom/0.1.1"
     /// Send again for up to 10 seconds if there is no answer or a 5xx. Axiom may then store events twice, when only its
     /// answer was lost.
     pub retry: bool = true

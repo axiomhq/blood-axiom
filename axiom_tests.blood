@@ -120,7 +120,7 @@ test "every request says who sends it" {
             let _ = ingest(axiom.Config { token: token.clone(), org_id: org_id.clone(), ..config() })?
             let h = http.ClientStubCtrl.requests()[0].headers.clone()
             assert h.get("Authorization") == .Some("Bearer $token") && h.get("Accept") == .Some("application/json")
-            assert h.get("User-Agent") == .Some("blood-axiom/0.1.0") && (h.get("X-Axiom-Org-Id") ?? "") == want_org
+            assert h.get("User-Agent") == .Some("blood-axiom/0.1.1") && (h.get("X-Axiom-Org-Id") ?? "") == want_org
         }
     }
 }
